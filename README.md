@@ -43,7 +43,7 @@ Semua patch ada di `patches/` dan diterapkan berurutan berdasarkan nama file:
 | `03-tu-z-texfast.py` | Sampling tekstur lebih ringan: aniso off, LOD bias naik (env `TU_Z_TEXFAST`, `TU_Z_LODBIAS`) |
 | `04-tu-z-bgra-swap.py` | Color swap WXYZ yang benar untuk B8G8R8A8 pada surface tiled (env `TU_Z_BGRA_SWAP`) |
 | `05-tu-z-sysmem-only.py` | Paksa rendering sysmem secara default dan perbaiki bin-restore preamble |
-| `06-tu-z-bgra-companion.py` | Pasangan patch 09: swap R/B di jalur tulis BGRA8 (shader, write mask, clear, copy, blit) |
+| `06-tu-z-bgra-companion.py` | Pasangan patch 04: swap R/B di jalur tulis BGRA8 (shader, write mask, clear, copy, blit) |
 | `12-tu-z-bgra-winlator-off.py` | Mematikan swap BGRA8 (04 + 06) secara default saat driver berjalan di dalam Winlator |
 
 Urutan penting: patch 12 harus berjalan setelah 04 dan 06 karena ia hanya mengubah nilai default
