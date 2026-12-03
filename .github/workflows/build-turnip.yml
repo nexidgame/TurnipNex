@@ -1,0 +1,262 @@
+name: Build Latest Mesa Turnip Driver
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Branch, tag, atau commit hash Mesa (contoh: main, 26.0, mesa-26.0.0)'
+        required: true
+        default: 'main'
+      release_suffix:
+        description: 'Akhiran versi rilis (kosongkan untuk otomatis NX1, NX2, dst.)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: r29
+      ANDROID_API: 35
+      MESA_DIR: mesa
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependensi build Ubuntu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential ninja-build python3-pip python3-mako python3-yaml \
+            glslang-tools bison flex cmake pkg-config zip unzip zstd curl git ccache
+          sudo pip3 install --break-system-packages --upgrade meson
+          meson --version
+
+      - name: Download & ekstrak Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          curl -L -o /tmp/android-ndk.zip https://dl.google.com/android/repository/android-ndk-${{ env.NDK_VERSION }}-linux.zip
+          unzip -q /tmp/android-ndk.zip -d /opt/
+          rm -f /tmp/android-ndk.zip
+          echo "NDK_ROOT=/opt/android-ndk-${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Clone source code Mesa terbaru
+        run: |
+          REF="${{ github.event.inputs.mesa_ref || 'main' }}"
+          git clone --depth=1 --branch "$REF" https://gitlab.freedesktop.org/mesa/mesa.git ${{ env.MESA_DIR }}
+
+      - name: Patch Checker & Terapkan Patch (.patch & .py)
+        run: |
+          cd ${{ env.MESA_DIR }}
+          git config user.email "builder@github.com"
+          git config user.name "Turnip Builder"
+
+          APPLIED_LOG="../applied_patches.txt"
+          SKIPPED_LOG="../skipped_patches.txt"
+          : > "$APPLIED_LOG"
+          : > "$SKIPPED_LOG"
+
+          if [ -d "../patches" ]; then
+            for patch_file in ../patches/*.patch ../patches/*.py; do
+              [ -e "$patch_file" ] || continue
+              PATCH_NAME=$(basename "$patch_file")
+              PATCH_DESC=$(grep -m1 -E '^(#\s*)?Subject:' "$patch_file" | sed -E 's/^(#\s*)?Subject:\s*(\[PATCH[^]]*\]\s*)?//')
+              if [ -z "$PATCH_DESC" ]; then
+                PATCH_DESC="$PATCH_NAME"
+              fi
+
+              echo "=========================================="
+              echo "Checking patch: $PATCH_NAME"
+              if [[ "$patch_file" == *.patch ]]; then
+                if git apply --check --ignore-whitespace "$patch_file" 2>/dev/null; then
+                  git apply --ignore-whitespace --verbose "$patch_file"
+                  echo "- \`${PATCH_NAME}\` — ${PATCH_DESC}" >> "$APPLIED_LOG"
+                  echo "STATUS: APPLIED ($PATCH_NAME)"
+                else
+                  echo "- \`${PATCH_NAME}\` — ${PATCH_DESC} *(skipped: conflict / already in upstream)*" >> "$SKIPPED_LOG"
+                  echo "STATUS: SKIPPED ($PATCH_NAME)"
+                fi
+              elif [[ "$patch_file" == *.py ]]; then
+                OUT=$(python3 "$patch_file")
+                echo "$OUT"
+                if echo "$OUT" | grep -q "applied"; then
+                  echo "- \`${PATCH_NAME}\` — ${PATCH_DESC}" >> "$APPLIED_LOG"
+                else
+                  echo "- \`${PATCH_NAME}\` — ${PATCH_DESC} *(${OUT})*" >> "$SKIPPED_LOG"
+                fi
+              fi
+            done
+          fi
+
+          if [ ! -s "$APPLIED_LOG" ]; then
+            echo "- *Tidak ada patch yang diterapkan*" >> "$APPLIED_LOG"
+          fi
+
+      - name: Kumpulkan Build Info (Mesa, Vulkan, NDK, Host)
+        run: |
+          cd ${{ env.MESA_DIR }}
+          MESA_VER=$(cat VERSION | tr -d '[:space:]')
+          CLEAN_VER=$(echo "$MESA_VER" | sed -E 's/-.*//')
+
+          INPUT_SUFFIX="${{ github.event.inputs.release_suffix }}"
+          if [ -n "$INPUT_SUFFIX" ]; then
+            SUFFIX="$INPUT_SUFFIX"
+          else
+            SUFFIX="NX${{ github.run_number }}"
+          fi
+
+          RELEASE_TITLE="Turnip_v${CLEAN_VER}_${SUFFIX}"
+
+          COMMIT_HASH=$(git rev-parse --short=12 HEAD | tr -d '\r\n')
+          COMMIT_DATE=$(git show -s --format=%cs HEAD | tr -d '\r\n')
+          BUILD_DATE=$(date -u +%Y-%m-%d)
+          HOST_OS=$(lsb_release -ds 2>/dev/null | head -n1 | tr -d '\r\n"')
+          GLIBC_VER=$(ldd --version 2>&1 | grep -m1 -oE '[0-9]+\.[0-9]+' | head -n1 | tr -d '\r\n')
+
+          VK_MAJOR="1"
+          VK_MINOR="4"
+          VK_PATCH=$(grep -oE '#define VK_HEADER_VERSION [0-9]+' include/vulkan/vulkan_core.h | awk '{print $3}' | head -n1 | tr -d '\r\n')
+          if [ -n "$VK_PATCH" ]; then
+            VULKAN_VER="${VK_MAJOR}.${VK_MINOR}.${VK_PATCH}"
+          else
+            VULKAN_VER="1.4"
+          fi
+
+          {
+            echo "MESA_VER=$MESA_VER"
+            echo "CLEAN_VER=$CLEAN_VER"
+            echo "RELEASE_TITLE=$RELEASE_TITLE"
+            echo "COMMIT_HASH=$COMMIT_HASH"
+            echo "COMMIT_DATE=$COMMIT_DATE"
+            echo "BUILD_DATE=$BUILD_DATE"
+            echo "HOST_OS=$HOST_OS"
+            echo "GLIBC_VER=$GLIBC_VER"
+            echo "VULKAN_VER=$VULKAN_VER"
+          } >> "$GITHUB_ENV"
+
+      - name: Buat Cross-File Meson Android ARM64 (API ${{ env.ANDROID_API }})
+        run: |
+          cat <<EOF > android-aarch64.txt
+          [binaries]
+          ar = '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+          c = ['ccache', '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${{ env.ANDROID_API }}-clang']
+          cpp = ['ccache', '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${{ env.ANDROID_API }}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+      - name: Konfigurasi & Compile Mesa Turnip (Adreno 710 Perf)
+        run: |
+          cd ${{ env.MESA_DIR }}
+          meson setup build-android \
+            --cross-file ../android-aarch64.txt \
+            --prefix "$PWD/install-android" \
+            -Dbuildtype=release \
+            -Dstrip=true \
+            -Db_ndebug=true \
+            -Db_lto=false \
+            -Dc_args="-O3 -march=armv8.2-a+crypto+fp16+dotprod -mtune=cortex-a78 -fno-plt -ffast-math -fomit-frame-pointer -fno-semantic-interposition" \
+            -Dcpp_args="-O3 -march=armv8.2-a+crypto+fp16+dotprod -mtune=cortex-a78 -fno-plt -ffast-math -fomit-frame-pointer -fno-semantic-interposition" \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=${{ env.ANDROID_API }} \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dllvm=disabled
+
+          ninja -C build-android install
+
+      - name: Kemas driver ke format ZIP (Adreno Tools)
+        run: |
+          RELEASE_TITLE="${{ env.RELEASE_TITLE }}"
+          ZIP_FILENAME="${RELEASE_TITLE}.zip"
+          SO_PATH="${{ env.MESA_DIR }}/install-android/lib/libvulkan_freedreno.so"
+
+          # 1. Paket ZIP (Format Adreno Tools untuk Eden / Winlator Mod)
+          mkdir -p out_zip
+          cp "$SO_PATH" out_zip/libvulkan_freedreno.so
+          cat <<EOF > out_zip/meta.json
+          {
+            "schemaVersion": 1,
+            "name": "${RELEASE_TITLE}",
+            "description": "Turnip v${{ env.CLEAN_VER }} (${{ env.COMMIT_HASH }}) | Vulkan ${{ env.VULKAN_VER }} | nexidgame",
+            "author": "${{ github.actor }}",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "Vulkan ${{ env.VULKAN_VER }}",
+            "minApi": 30,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+          (cd out_zip && zip -r "../${ZIP_FILENAME}" libvulkan_freedreno.so meta.json)
+
+          {
+            echo "ZIP_FILENAME=${ZIP_FILENAME}"
+          } >> "$GITHUB_ENV"
+
+      - name: Susun Release Notes
+        run: |
+          {
+            echo "Synced with the latest Mesa \`${{ github.event.inputs.mesa_ref || 'main' }}\` branch"
+            echo ""
+            echo "### Build Info"
+            echo "| Component | Detail |"
+            echo "| :--- | :--- |"
+            echo "| **Driver** | \`${{ env.RELEASE_TITLE }}\` |"
+            echo "| **Source Version** | \`${{ env.MESA_VER }}\` |"
+            echo "| **Commit** | [\`${{ env.COMMIT_HASH }}\`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/${{ env.COMMIT_HASH }}) (${{ env.COMMIT_DATE }}) |"
+            echo "| **Vulkan** | \`${{ env.VULKAN_VER }}\` |"
+            echo "| **Android NDK** | \`${{ env.NDK_VERSION }}\`, \`compiler=android${{ env.ANDROID_API }}\` |"
+            echo "| **glibc build host** | ${{ env.HOST_OS }} |"
+            echo "| **glibc build requires** | glibc ${{ env.GLIBC_VER }} or newer in the rootfs |"
+            echo "| **Build date** | ${{ env.BUILD_DATE }} |"
+            echo ""
+            echo "### Applied Patches"
+            if [ -s applied_patches.txt ]; then
+              cat applied_patches.txt
+            else
+              echo "- None"
+            fi
+            if [ -s skipped_patches.txt ]; then
+              echo ""
+              echo "### Skipped Patches (Conflict / Already Upstream)"
+              cat skipped_patches.txt
+            fi
+          } > release_notes.md
+
+          cat release_notes.md
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.RELEASE_TITLE }}
+          path: |
+            ${{ env.ZIP_FILENAME }}
+
+      - name: Buat GitHub Release otomatis
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.RELEASE_TITLE }}
+          name: "${{ env.RELEASE_TITLE }}"
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          fail_on_unmatched_files: true
+          files: |
+            ./${{ env.ZIP_FILENAME }}
+          body_path: ./release_notes.md
